@@ -3,6 +3,7 @@ load_dotenv()
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 import random
 import string
 import aiohttp
@@ -11,6 +12,7 @@ import os
 import gc
 import qrcode
 from google import genai
+from telethon.tl import types
 import json
 import asyncio
 try:
@@ -25,6 +27,14 @@ from telethon import TelegramClient, events, Button, functions, types
 from telethon.tl.functions.channels import GetParticipantRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import GetHistoryRequest, GetFullChatRequest, CheckChatInviteRequest
 from telethon.tl.types import ChannelParticipantsSearch, InputPeerChannel, InputPeerChat
+from telethon.tl.types.auth import (
+    SentCodeTypeApp, SentCodeTypeSms, SentCodeTypeCall,
+    SentCodeTypeFlashCall, SentCodeTypeEmailCode,
+    SentCodeTypeFragmentSms, SentCodeTypeMissedCall,
+)
+from telethon.tl.functions.contacts import ResolvePhoneRequest
+from telethon.tl.functions.account import SendVerifyEmailCodeRequest, VerifyEmailRequest
+from telethon.tl.types import EmailVerifyPurposeLoginSetup, EmailVerificationCode
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
@@ -37,6 +47,7 @@ from telethon.errors import (
     ChatAdminRequiredError,
     ChannelPrivateError,
     MessageNotModifiedError,
+    PhoneNumberOccupiedError,
 )
 from pymongo import MongoClient
 
@@ -58,13 +69,16 @@ MAILTM_BASE = "https://api.mail.tm"
 OTP_CHARGE = 1.0
 temp_mail_states = {}   # user_id → state dict
 
-# ✅ YE KARO — env se padho:
-CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "itz_darkX")
-GROUP_USERNAME   = os.getenv("GROUP_USERNAME", "")
-OTP_GROUP_ID     = int(os.getenv("OTP_GROUP_ID", "0"))
-PAYMENT_LOG_GROUP= int(os.getenv("PAYMENT_LOG_GROUP", "0"))
-CHANNEL_LINK     = os.getenv("CHANNEL_LINK", "")
-GROUP_LINK       = os.getenv("GROUP_LINK", "")
+# Force Join Setup
+CHANNEL_USERNAME = "itz_darkX"
+GROUP_USERNAME = "-1003944403417"
+
+# Groups Configuration
+OTP_GROUP_ID = -1003944403417          # Main OTP Group
+PAYMENT_LOG_GROUP = -1004338467560     # Payment Verification Group ID
+
+CHANNEL_LINK = "https://t.me/itz_darkX"
+GROUP_LINK = "https://t.me/+Vhaq8wgS8cRkZjhl"
 
 # MongoDB Connection String
 MONGO_URI = os.getenv("MONGO_URI")
@@ -83,7 +97,6 @@ db["forced_chats"].create_index("chat_id", unique=True)
 # Temporary runtime states
 user_states = {}
 login_states = {}
-
 
 # Telethon bot client (session string optional for bot)
 bot = TelegramClient("StoreBot", API_ID, API_HASH)
@@ -140,7 +153,6 @@ class _MockEvent:
 
     async def get_sender(self):
         return await self._orig.get_sender()
-
 
 ADMIN_CMD_FORMATS = {
     "addfjoin": (
@@ -233,7 +245,6 @@ ADMIN_CMD_FORMATS = {
     ),
 }
 
-
 async def _process_admin_pending(event, state):
     """Owner ne admin panel button ke baad text bheja — handle karo."""
     pending = state.get("admin_cmd_pending")
@@ -293,7 +304,6 @@ def get_formatted_time():
     time_str = now.strftime("%I:%M:%S %p")
     return date_str, time_str
 
-
 def mask_upi_id(upi: str) -> str:
     if not upi or "@" not in upi:
         return "N/A"
@@ -305,7 +315,6 @@ def mask_upi_id(upi: str) -> str:
     else:
         masked_name = name[:2] + "*" * (len(name) - 4) + name[-2:]
     return f"{masked_name}@{domain}"
-
 
 def _detect_image_mime(data: bytes) -> str:
     """Image ke actual magic bytes se correct MIME type detect karo."""
@@ -320,7 +329,6 @@ def _detect_image_mime(data: bytes) -> str:
     if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         return "image/webp"
     return "image/jpeg"
-
 
 async def extract_ss_details(photo_bytes: bytes) -> dict:
     global current_key_index, ai_client
@@ -589,7 +597,6 @@ async def _advance_batch(user_id, session_data, success=True):
     )
     session_data["msg_id"] = sent.id
 
-
 async def _finalize_batch(user_id, session_data):
     """Batch complete → ONE consolidated group log + ONE DM."""
     completed = session_data.get("batch_completed", [])
@@ -708,7 +715,6 @@ def _lock_for(name: str) -> asyncio.Lock:
         _session_locks[name] = asyncio.Lock()
     return _session_locks[name]
 
-
 async def safe_disconnect(client):
     if not client:
         return
@@ -763,7 +769,6 @@ def get_available_countries(acc_type: str = "fresh"):
     ]
     return list(accounts_col.aggregate(pipeline))
 
-
 def mask_phone_number(phone: str, country_code: str = None) -> str:
     phone_clean = re.sub(r'[\s\-\(\)]', '', phone)
     if not phone_clean.startswith('+'):
@@ -788,7 +793,6 @@ def mask_phone_number(phone: str, country_code: str = None) -> str:
         return f"{cc}{'*' * 3}{last_three}"
     return f"{cc}{'*' * hidden_len}{last_three}"
 
-
 def get_flag_emoji(country_name: str) -> str:
     custom_flags = {"usa": "🇺🇸", "us": "🇺🇸", "uk": "🇬🇧", "uae": "🇦🇪", "india": "🇮🇳"}
     clean_name = country_name.strip().lower()
@@ -801,13 +805,77 @@ def get_flag_emoji(country_name: str) -> str:
     except Exception:
         return "🌍"
 
-
 def extract_otp(text: str) -> str:
     match = re.search(r'\b\d{5,6}\b', text)
     if match:
         return match.group(0)
     return "NOT-FOUND"
 
+# ============================================================
+# ============ OTP CHANNEL DETECTION =========================
+# ============================================================
+def guess_email_provider(pattern: str) -> str:
+    if not pattern or pattern == "N/A": return "Unknown"
+    p = pattern.lower()
+    if "gmail" in p: return "Gmail"
+    if "outlook" in p or "hotmail" in p: return "Outlook"
+    if "yahoo" in p: return "Yahoo"
+    if "proton" in p: return "ProtonMail"
+    if "icloud" in p or "me.com" in p: return "iCloud"
+    return "Unknown"
+
+async def detect_otp_channel(client, phone: str) -> dict:
+    """Send code request → OTP kahan aayega detect karo."""
+    try:
+        sent = await client.send_code_request(phone)
+    except Exception as e:
+        return {"ok": False, "channel": "unknown", "is_already_registered": None,
+                "phone_code_hash": None, "email_pattern": None, "email_provider": None,
+                "raw_type": type(e).__name__, "message": f"❌ Send code fail: {e}"}
+
+    t = sent.type
+    out = {"ok": True, "phone_code_hash": sent.phone_code_hash,
+           "raw_type": type(t).__name__, "email_pattern": None,
+           "email_provider": None, "is_already_registered": None,
+           "channel": "unknown", "message": ""}
+
+    if isinstance(t, SentCodeTypeApp):
+        out["channel"] = "telegram"
+        out["is_already_registered"] = False   # 👈 FIX: App type = NOT proof of registration
+        out["message"] = (
+            "📲 OTP <b>Telegram App</b> me aayega (SMS nahi).\n"
+            "⚠️ <i>Number pe purana Telegram association ho sakta hai — "
+            "sign_up ke waqt confirm hoga.</i>"
+        )
+     
+    elif isinstance(t, SentCodeTypeEmailCode):
+        out["channel"] = "email"; out["is_already_registered"] = True
+        out["email_pattern"] = getattr(t, "email_pattern", "N/A")
+        out["email_provider"] = guess_email_provider(out["email_pattern"])
+        out["message"] = (f"📧 OTP <b>EMAIL / GMAIL</b> par aayega.\n"
+                          f"📮 Provider: <b>{out['email_provider']}</b>\n"
+                          f"🔒 Pattern: <code>{out['email_pattern']}</code>")
+    elif isinstance(t, SentCodeTypeSms):
+        out["channel"] = "sms"; out["is_already_registered"] = False
+        out["message"] = "💬 OTP <b>SMS</b> me aayega — fresh number."
+    elif isinstance(t, SentCodeTypeCall):
+        out["channel"] = "call"; out["is_already_registered"] = False
+        out["message"] = "📞 OTP <b>Voice Call</b> se."
+    elif isinstance(t, SentCodeTypeFlashCall):
+        out["channel"] = "flash_call"; out["is_already_registered"] = False
+        out["message"] = "📞 Flash Call aayega."
+    elif isinstance(t, SentCodeTypeMissedCall):
+        out["channel"] = "missed_call"; out["is_already_registered"] = False
+        out["message"] = "📞 Missed call aayega."
+    elif isinstance(t, SentCodeTypeFragmentSms):
+        out["channel"] = "fragment_sms"; out["is_already_registered"] = False
+        out["message"] = "💬 Fragment SMS aayega."
+    else:
+        out["message"] = f"❓ Unknown: <code>{type(t).__name__}</code>"
+
+    print(f"🔍 [OTP-CHANNEL] {phone} → {out['channel']} | registered={out['is_already_registered']}")
+    return out
+# ============================================================
 
 def get_user(user_id, referrer_id=None):
     user = users_col.find_one({"user_id": user_id})
@@ -865,7 +933,6 @@ def styled_inline(text, data, color="primary"):
     )
     return btn
 
-
 def styled_url(text, url, color="primary"):
     """URL button with background color + BOLD UPPERCASE text."""
     btn = Button.url(_to_bold_upper(text), url)
@@ -884,7 +951,6 @@ def get_state(user_id):
 # ================= TEMP MAIL HELPERS =================
 def _rand_str(n=10):
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
-
 
 async def mailtm_create_account():
     """Create new random mail.tm account."""
@@ -934,7 +1000,6 @@ async def mailtm_create_account():
         print(f"🚨 [TEMPMAIL] create err: {e}")
         return None
 
-
 async def mailtm_fetch_messages(token):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
@@ -948,7 +1013,6 @@ async def mailtm_fetch_messages(token):
         print(f"🚨 [TEMPMAIL] fetch err: {e}")
         return []
 
-
 async def mailtm_get_message(token, msg_id):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
@@ -960,7 +1024,6 @@ async def mailtm_get_message(token, msg_id):
     except Exception as e:
         print(f"🚨 [TEMPMAIL] get msg err: {e}")
         return None
-
 
 async def refresh_temp_mail_state(state, user_id, update_otp=True):
     """Poll mail.tm, update state. Returns True if changed."""
@@ -1049,7 +1112,6 @@ async def refresh_temp_mail_state(state, user_id, update_otp=True):
 
     state["seen_ids"] = list(seen)
     return changed
-
 
 def build_temp_mail_text(state):
     email = state.get("email", "—")
@@ -1160,10 +1222,7 @@ async def cleanup_session(session_path: str, active_client=None):
                         print(f"Could not remove locked session file (giving up): {full_path}")
                     await asyncio.sleep(0.5)
 
-
 # ================= KEYBOARDS =================
-from telethon.tl import types
-
 def main_keyboard():
     return types.ReplyKeyboardMarkup(
         rows=[
@@ -1218,6 +1277,233 @@ def main_keyboard():
         selective=False,
         persistent=False
     )
+
+def owner_keyboard():
+    return types.ReplyKeyboardMarkup(
+        rows=[
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🔴 Bot OFF"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🟢 Bot ON"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📊 Stats"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📈 Bot Status"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("➕ Add Group / Channel"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📋 FJoin List"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🗑️ Clear FJoin"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🔴 Disable FJoin"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🟢 Enable FJoin"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("➕ Add Account"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📥 Bulk Add"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📦 Stock"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🚪 Logout Acc"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("➕ Add Coupon"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📋 List Coupons"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🗑️ Delete Coupon"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("➕ Add Support"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📋 List Support"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🗑️ Remove Support"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("💰 Credit"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("💸 Debit"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🟢 USDT ON"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_success=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🔴 USDT OFF"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("📢 Broadcast"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("✏️ Set Start Msg"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    ),
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🔄 Reset Start Msg"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("🧪 Test AI"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_primary=True)
+                    )
+                ]
+            ),
+            types.KeyboardButtonRow(
+                buttons=[
+                    types.KeyboardButton(
+                        text=_to_bold_upper("⚠️ RESET DATABASE"),
+                        type=types.ButtonTypeDefault(),
+                        style=types.KeyboardButtonStyle(bg_danger=True)
+                    )
+                ]
+            ),
+        ],
+        resize=True,
+        single_use=False,
+        selective=False,
+        persistent=False
+    )
+
+
+def get_start_keyboard(user_id: int):
+    return owner_keyboard() if user_id in OWNER_IDS else main_keyboard()
+
+def get_start_welcome_text(user_id: int, default_text: str) -> str:
+    if user_id in OWNER_IDS:
+        return "<b>Welcome Boss</b>\nAdmin Dashboard is ready"
+    return default_text
 
 def logout_keyboard():
     return [[styled_inline("🔴 Logout Bot Session", b"customer_logout", "danger")]]
@@ -1603,7 +1889,7 @@ async def admins_panel_cmd(event: events.NewMessage.Event):
         # Accounts
         [styled_inline("➕ Add Account", b"admin_add", "success"),
          styled_inline("📥 Bulk Add", b"admin_addbulk", "success")],
-        [styled_inline("📦 Stock", b"admin_stock", "primary"),
+[styled_inline("📦 Stock", b"admin_stock", "primary"),
          styled_inline("🚪 Logout Acc", b"admin_logout", "danger")],
 
         # Coupons
@@ -1778,7 +2064,6 @@ async def add_coupon_cmd(event: events.NewMessage.Event):
         parse_mode='html', reply_to=event.message
     )
 
-
 @bot.on(events.NewMessage(pattern=r"^/listcoupons$"))
 async def list_coupons_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
@@ -1794,7 +2079,6 @@ async def list_coupons_cmd(event: events.NewMessage.Event):
         text += f"<code>{c['code']}</code> — ₹{c.get('amount', 0):.2f} — {status}\n"
     await event.reply(text, parse_mode='html', reply_to=getattr(event, 'message', None))
 
-
 @bot.on(events.NewMessage(pattern=r"^/deletecoupon"))
 async def delete_coupon_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
@@ -1809,6 +2093,332 @@ async def delete_coupon_cmd(event: events.NewMessage.Event):
         await event.reply(f"❌ Coupon <code>{code}</code> nahi mila!", parse_mode='html', reply_to=event.message)
         return
     await event.reply(f"🗑️ Coupon <code>{code}</code> delete ho gaya!", parse_mode='html', reply_to=event.message)
+
+
+# ═══════════════════════════════════════════════════════════
+# ═══════ NEW ID REGISTRATION (FRESH NUMBERS ONLY) ══════════
+# ═══════════════════════════════════════════════════════════
+@bot.on(events.NewMessage(pattern=r"^/addnew$"))
+async def addnew_cmd(event: events.NewMessage.Event):
+    """Owner-only. Fresh number + email + email verify + SMS verify."""
+    if event.sender_id not in OWNER_IDS:
+        return
+    state = get_state(event.sender_id)
+    state["state"] = "awaiting_newreg_phone"
+    state["newreg_client"] = None
+    state["newreg_phone"] = None
+    state["newreg_phone_code_hash"] = None
+    state["newreg_email"] = None
+    await event.reply(
+        "✨ <b>REGISTER NEW TELEGRAM ID</b>\n\n"
+        "⚠️ <b>Sirf FRESH numbers ke liye!</b>\n"
+        "🔍 Step: Number → Email → Email OTP → SMS OTP\n\n"
+        "📱 <b>Step 1 — Enter phone number with country code:</b>\n"
+        "Example: <code>+919876543210</code>",
+        parse_mode='html'
+    )
+
+@bot.on(events.NewMessage())
+async def newreg_flow_handler(event):
+    """Owner /addnew flow: phone → email → email OTP → SMS OTP → signup."""
+    if event.sender_id not in OWNER_IDS:
+        return
+    if not event.text or event.text.startswith("/"):
+        return
+
+    state = get_state(event.sender_id)
+    current = state.get("state", "")
+    if not current or not current.startswith("awaiting_newreg_"):
+        return
+
+        # ═══════ STEP 1 — PHONE ENTRY (bas validate + store) ═══════
+    if current == "awaiting_newreg_phone":
+        phone = event.text.strip()
+
+        if not phone.startswith("+"):
+            await event.reply(
+                "❌ <b>Invalid format!</b>\n\n"
+                "Country code ke saath:\n<code>+919876543210</code>",
+                parse_mode='html'
+            )
+            return
+
+        # Client banao (send_code_request abhi nahi)
+        session_name = f"sessions/newreg_{phone.replace('+','').replace(' ','')}"
+        import os as _os
+        _sess_path = f"{session_name}.session"
+        if _os.path.exists(_sess_path):
+            try: _os.remove(_sess_path)
+            except Exception as _e: print(f"Old session remove err: {_e}")
+
+        try:
+            client = TelegramClient(session_name, API_ID, API_HASH)
+            await client.connect()
+        except Exception as e:
+            await event.reply(f"❌ <b>Connect fail:</b>\n<code>{e}</code>", parse_mode='html')
+            state["state"] = None
+            return
+
+        state["newreg_client"] = client
+        state["newreg_phone"] = phone
+        state["state"] = "awaiting_newreg_email"   # 👈 seedha email maango
+
+        await event.reply(
+            f"✅ <b>Phone noted:</b> <code>{phone}</code>\n\n"
+            f"📧 <b>Step 2 — Email address enter karein:</b>\n"
+            f"Example: <code>myemail@gmail.com</code>",
+            parse_mode='html'
+        )
+        return   
+ 
+        # ═══════ STEP 2 — EMAIL ENTRY + SEND CODE + SEND EMAIL CODE ═══════
+    if current == "awaiting_newreg_email":
+        email = event.text.strip().lower()
+
+        if "@" not in email or "." not in email.split("@")[-1]:
+            await event.reply(
+                "❌ <b>Invalid email!</b>\n\n"
+                "Format: <code>name@gmail.com</code>",
+                parse_mode='html'
+            )
+            return
+
+        client = state.get("newreg_client")
+        phone = state.get("newreg_phone")
+
+        if not client or not phone:
+            await event.reply("❌ <b>Session expire!</b>\n\n💡 /addnew dobara.", parse_mode='html')
+            state["state"] = None
+            return
+
+        await event.reply(
+            "🔍 <b>Number check + email code bhej rahe hain...</b>",
+            parse_mode='html'
+        )
+
+        # ── STEP A: send_code_request (FRESH hash) ──
+        info = await detect_otp_channel(client, phone)
+
+        if not info["ok"]:
+            await event.reply(f"❌ <b>Send code fail:</b>\n{info['message']}", parse_mode='html')
+            await safe_disconnect(client)
+            state["state"] = None
+            return
+
+        # ❌ Email recovery = already registered → block
+        if info["is_already_registered"] and info["channel"] == "email":
+            await event.reply(
+                f"❌ <b>BLOCKED — Number already registered!</b>\n\n"
+                f"📱 <b>Phone:</b> <code>{phone}</code>\n"
+                f"🔍 <b>Reason:</b> 📧 Email recovery set hai\n\n"
+                f"⚠️ <i>Fresh number try karein.</i>",
+                parse_mode='html'
+            )
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+            return
+
+        # ⚠️ App type = warn but proceed
+        if info["channel"] == "telegram":
+            await event.reply(
+                f"⚠️ <b>Warning — App session detected</b>\n\n"
+                f"📱 <b>Phone:</b> <code>{phone}</code>\n"
+                f"{info['message']}\n\n"
+                f"💡 <i>sign_up ke waqt confirm hoga ki fresh hai ya registered.</i>",
+                parse_mode='html'
+            )
+
+        # ── STEP B: SendVerifyEmailCodeRequest (IMMEDIATELY, same hash) ──
+        try:
+            result = await client(SendVerifyEmailCodeRequest(
+                purpose=EmailVerifyPurposeLoginSetup(
+                    phone_number=phone,
+                    phone_code_hash=info["phone_code_hash"]   # 👈 FRESH hash
+                ),
+                email=email
+            ))
+
+            code_len = getattr(result, "code_length", 6)
+            state["newreg_phone_code_hash"] = info["phone_code_hash"]
+            state["newreg_otp_channel"] = info["channel"]
+            state["newreg_email"] = email
+            state["newreg_email_code_len"] = code_len
+            state["state"] = "awaiting_newreg_email_otp"
+
+            await event.reply(
+                f"📧 <b>Email OTP Sent!</b>\n\n"
+                f"📮 <b>Email:</b> <code>{email}</code>\n"
+                f"🔢 <b>Code length:</b> <code>{code_len}</code> digits\n\n"
+                f"📥 <b>Step 3 — Email pe aaya OTP enter karein:</b>",
+                parse_mode='html'
+            )
+
+        except Exception as e:
+            await event.reply(
+                f"❌ <b>Email send fail:</b>\n<code>{e}</code>\n\n"
+                f"💡 /addnew dobara try karein.",
+                parse_mode='html'
+            )
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+        return    
+    
+    # ═══════ STEP 3 — EMAIL OTP VERIFY ═══════
+    if current == "awaiting_newreg_email_otp":
+        email_otp = event.text.strip()
+        client = state.get("newreg_client")
+        phone = state.get("newreg_phone")
+        code_hash = state.get("newreg_phone_code_hash")
+        email = state.get("newreg_email")
+
+        if not client or not phone or not code_hash:
+            await event.reply("❌ <b>Session expire!</b>\n\n💡 /addnew dobara.", parse_mode='html')
+            state["state"] = None
+            return
+
+        try:
+            await client(VerifyEmailRequest(
+                purpose=EmailVerifyPurposeLoginSetup(
+                    phone_number=phone,
+                    phone_code_hash=code_hash
+                ),
+                verification=EmailVerificationCode(code=email_otp)
+            ))
+
+            # ✅ Email verified! Ab SMS OTP ke liye state change
+            state["state"] = "awaiting_newreg_otp"
+
+            await event.reply(
+                f"✅ <b>Email Verified!</b>\n\n"
+                f"📱 <b>Ab SMS pe aaya OTP enter karein:</b>\n"
+                f"<i>(SMS pehle hi bhej diya tha — check karein)</i>",
+                parse_mode='html'
+            )
+            return
+
+        except SessionPasswordNeededError:
+            await event.reply(
+                "⚠️ <b>Yeh email already has Telegram account!</b>\n\n"
+                "💡 Alag email try karein.",
+                parse_mode='html'
+            )
+            return
+        except Exception as e:
+            await event.reply(
+                f"❌ <b>Email verify fail:</b>\n<code>{e}</code>\n\n"
+                f"💡 Sahi OTP enter karein.",
+                parse_mode='html'
+            )
+            return
+
+    # ═══════ STEP 4 — SMS OTP + SIGN_UP ═══════
+    if current == "awaiting_newreg_otp":
+        otp = event.text.strip()
+        client = state.get("newreg_client")
+        phone = state.get("newreg_phone")
+        code_hash = state.get("newreg_phone_code_hash")
+        email = state.get("newreg_email")
+
+        if not client or not phone or not code_hash:
+            await event.reply("❌ <b>Session expire!</b>\n\n💡 /addnew dobara.", parse_mode='html')
+            state["state"] = None
+            return
+
+        try:
+            await client.sign_up(
+                phone=phone, code=otp,
+                phone_code_hash=code_hash,
+                first_name="User", last_name=""
+            )
+
+            await event.reply(
+                f"🎉 <b>Naya Telegram ID Ban Gaya!</b>\n\n"
+                f"📱 <b>Phone:</b> <code>{phone}</code>\n"
+                f"📧 <b>Email:</b> <code>{email}</code>",
+                parse_mode='html'
+            )
+
+            try:
+                accounts_col.insert_one({
+                    "phone": phone, "country_code": "",
+                    "country_name": "Unknown", "price": 0,
+                    "2fa_password": None, "type": "fresh",
+                    "sold": False, "created_by": event.sender_id,
+                    "created_at": datetime.now(),
+                    "email": email,
+                    "note": "Owner /addnew (with email)",
+                })
+            except Exception as db_err:
+                print(f"DB save err: {db_err}")
+
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+            state.pop("newreg_phone_code_hash", None)
+            state.pop("newreg_email", None)
+            return
+
+        except PhoneNumberOccupiedError:
+            await event.reply(
+                f"❌ <b>BLOCKED — Number already registered!</b>\n\n"
+                f"📱 <b>Phone:</b> <code>{phone}</code>\n\n"
+                f"⚠️ <i>sign_up reject — number exists.</i>\n"
+                f"💡 <b>Fresh number try karein.</b>",
+                parse_mode='html'
+            )
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+            state.pop("newreg_phone_code_hash", None)
+            state.pop("newreg_email", None)
+            return
+
+        except SessionPasswordNeededError:
+            await event.reply(
+                f"❌ <b>BLOCKED — 2FA account!</b>\n\n"
+                f"📱 <code>{phone}</code>\n\n"
+                f"💡 Fresh number try karein.",
+                parse_mode='html'
+            )
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+            state.pop("newreg_phone_code_hash", None)
+            state.pop("newreg_email", None)
+            return
+
+        except PhoneCodeInvalidError:
+            await event.reply(
+                "❌ <b>Galat SMS OTP!</b>\n\n💡 Sahi code dobara enter karein.",
+                parse_mode='html'
+            )
+            return
+
+        except PhoneCodeExpiredError:
+            await event.reply(
+                "⏰ <b>SMS OTP Expire!</b>\n\n💡 /addnew dobara try karein.",
+                parse_mode='html'
+            )
+            await safe_disconnect(client)
+            state["state"] = None
+            state.pop("newreg_client", None)
+            state.pop("newreg_phone", None)
+            state.pop("newreg_phone_code_hash", None)
+            state.pop("newreg_email", None)
+            return
+
+        except Exception as e:
+            await event.reply(f"❌ <b>sign_up error:</b>\n<code>{e}</code>", parse_mode='html')
+            await safe_disconnect(client)
+            state["state"] = None
+            return
 
 @bot.on(events.NewMessage(pattern=r"^/usdtoff$"))
 async def usdt_off_cmd(event: events.NewMessage.Event):
@@ -1867,7 +2477,6 @@ PREMIUM_EMOJI_IDS = {
     "🔵": "",
     "🟡": "",
 }
-
 
 def pe(emoji: str, is_premium: bool) -> str:
     if is_premium:
@@ -2119,7 +2728,6 @@ async def get_active_sessions_hash(client):
     except Exception as e:
         print(f"⚠️ [SESSION] GetAuthorizations failed: {e}")
         return None
-
 
 async def send_login_success_message(user_id, session_data):
     """Login success message bhejo (edit + fallback)."""
@@ -2383,7 +2991,6 @@ async def background_message_checker():
             except Exception as e:
                 print(f"Auto-checker error for {user_id}: {e}")            
 
-
 async def typewriter_effect(event, final_text, buttons=None):
     # HTML tags hata kar plain text banate hain
     plain_text = re.sub(r'<[^>]+>', '', final_text)
@@ -2471,7 +3078,7 @@ async def start_cmd(event: events.NewMessage.Event):
     bot_name = me.first_name.upper()
     ref_link = f"https://t.me/{me.username}?start=REF{user_id}4F886"
 
-        # ✅ Typewriter Animation Logic
+    # ✅ Typewriter Animation Logic
     custom_config = settings_col.find_one({"type": "custom_start_message"})
 
     if custom_config and "message" in custom_config:
@@ -2479,26 +3086,26 @@ async def start_cmd(event: events.NewMessage.Event):
             first_name=first_name, bot_name=bot_name, ref_link=ref_link
         )
         stylish_welcome_text = apply_premium_emojis_to_text(stylish_welcome_text, is_premium)
-        await typewriter_effect(event, stylish_welcome_text, buttons=main_keyboard())
+        stylish_welcome_text = get_start_welcome_text(user_id, stylish_welcome_text)
+        await typewriter_effect(event, stylish_welcome_text, buttons=get_start_keyboard(user_id))
     else:
         stylish_welcome_text = (
-            f"<b>╔══════════════════════╗</b>\n"
-            f"<b>║   {pe('💎', is_premium)} WELCOME TO {pe('💎', is_premium)}   ║</b>\n"
-            f"<b>║           {bot_name}</b>\n"
-            f"<b>╚══════════════════════╝</b>\n\n"
-            f"{pe('👋', is_premium)} Hey <b>{first_name}</b>\n\n"
-            f"<blockquote>"
-            f"{pe('🎁', is_premium)} <b>REFER & EARN</b>\n"
-            f"{pe('🟢', is_premium)} <b>Bonus Rate:</b> <code>2% Instant Cashback</code>\n"
-            f"{pe('🔵', is_premium)} <b>Kaise:</b> Jab dost wallet deposit karega, 2% bonus seedhe aapko milega\n"
-            f"{pe('🟡', is_premium)} <b>Unlimited:</b> Jitna refer karoge, utna zyada profit"
-            f"</blockquote>\n\n"
+            f"<b>{pe('👑', is_premium)} PREMIUM TELEGRAM ACCOUNT STORE</b>\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"{pe('⚡️', is_premium)} Instant Account Delivery\n"
+            f"{pe('🔐', is_premium)} Secure &amp; Verified Accounts\n"
+            f"{pe('💰', is_premium)} Fast &amp; Easy Payments\n"
+            f"{pe('📩', is_premium)} Automatic OTP Forwarding\n"
+            f"{pe('🌍', is_premium)} Multiple Countries Available\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
             f"{pe('🔗', is_premium)} <b>Your Referral Link:</b>\n"
             f"<code>{ref_link}</code>\n\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"{pe('⚡', is_premium)} <b>Choose an option below:</b> {pe('⚡', is_premium)}"
+            f"{pe('🚀', is_premium)} Welcome to the ultimate marketplace for premium Telegram accounts.\n\n"
+            f"Select an option below to get started."
         )
-        await typewriter_effect(event, stylish_welcome_text, buttons=main_keyboard())
+        stylish_welcome_text = get_start_welcome_text(user_id, stylish_welcome_text)
+        await typewriter_effect(event, stylish_welcome_text, buttons=get_start_keyboard(user_id))
 
 @bot.on(events.NewMessage(pattern=r"^/setstartmsg"))
 async def set_start_msg_cmd(event: events.NewMessage.Event):
@@ -2592,7 +3199,8 @@ async def add_single_acc_cmd(event: events.NewMessage.Event):
     keyboard = [
         [styled_inline("🔥 Spam Account", b"add_type_spam", "danger")],
         [styled_inline("🌱 Fresh Account", b"add_type_fresh", "success")],
-        [styled_inline("🆕 New Registered", b"add_type_registered", "primary")]
+        [styled_inline("🆕 Registered", b"add_type_registered", "primary")],
+        [styled_inline("✨ Register NEW ID (Sign Up)", b"add_type_newregister", "success")],  # 👈 NAYA
     ]
     await event.reply("🌍 **[Owner]** Select Account Type:", buttons=keyboard)
 
@@ -2732,7 +3340,6 @@ async def credit_cmd(event: events.NewMessage.Event):
     except Exception:
         pass
 
-
 @bot.on(events.NewMessage(pattern=r"^/debit"))
 async def debit_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
@@ -2797,7 +3404,6 @@ async def debit_cmd(event: events.NewMessage.Event):
     except Exception:
         pass
 
-
 # ================= TRACK CHATS =================
 @bot.on(events.ChatAction())
 async def on_chat_member_update(event):
@@ -2814,7 +3420,6 @@ async def on_chat_member_update(event):
     except Exception as e:
         print(f"Error tracking chat member update: {e}")
 
-
 @bot.on(events.NewMessage())
 async def track_chats(event: events.NewMessage.Event):
     if event.is_private:
@@ -2829,7 +3434,6 @@ async def track_chats(event: events.NewMessage.Event):
         )
     except Exception:
         pass
-
 
 # ================= BULK ADD =================
 @bot.on(events.NewMessage(pattern=r"^/addbulk"))
@@ -2867,7 +3471,6 @@ async def add_bulk_cmd(event: events.NewMessage.Event):
     user_states[user_id] = {"bulk_queue": queue, "completed": 0, "total": len(queue)}
     await process_next_bulk_account(bot, user_id, event)
 
-
 # ================= OWNER LOGOUT =================
 @bot.on(events.NewMessage(pattern=r"^/logout"))
 async def logout_acc_cmd(event: events.NewMessage.Event):
@@ -2899,7 +3502,6 @@ async def logout_acc_cmd(event: events.NewMessage.Event):
         accounts_col.update_one({"phone": target_phone}, {"$set": {"sold": True, "status": "logged_out"}})
     await status_msg.edit(f"✅ **Account `{target_phone}` logged out and removed from stock!**")
 
-
 # ================= FORCE JOIN =================
 @bot.on(events.NewMessage(pattern=r"^/addfjoin"))
 async def add_fjoin_cmd(event: events.NewMessage.Event):
@@ -2929,7 +3531,6 @@ async def add_fjoin_cmd(event: events.NewMessage.Event):
         f"🔗 **Link:** {link}"
     )
 
-
 @bot.on(events.NewMessage(pattern=r"^/fjoinlist"))
 async def list_fjoin_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
@@ -2942,7 +3543,6 @@ async def list_fjoin_cmd(event: events.NewMessage.Event):
     for idx, ch in enumerate(channels, 1):
         text += f"{idx}. **Target:** `{ch['username']}`\n   🔗 **Link:** {ch['link']}\n\n"
     await event.reply(text)
-
 
 @bot.on(events.NewMessage(pattern=r"^/clearfjoin"))
 async def clear_fjoin_cmd(event: events.NewMessage.Event):
@@ -2965,7 +3565,6 @@ async def clear_fjoin_cmd(event: events.NewMessage.Event):
     settings_col.update_one({"type": "force_join"}, {"$set": {"channels": new_channels}}, upsert=True)
     await event.reply(f"✅ **Success!** `{target}` ko Force Join list se hata diya gaya hai.")
 
-
 @bot.on(events.NewMessage(pattern=r"^/disablefjoin"))
 async def disable_fjoin_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
@@ -2973,14 +3572,12 @@ async def disable_fjoin_cmd(event: events.NewMessage.Event):
     settings_col.update_one({"type": "force_join_status"}, {"$set": {"status": "off"}}, upsert=True)
     await event.reply("🔴 **Force Join System Successfully OFF Kar Diya Gaya Hai!**\n\nAb koi bhi user bina join kiye bot use kar payega.")
 
-
 @bot.on(events.NewMessage(pattern=r"^/enablefjoin"))
 async def enable_fjoin_cmd(event: events.NewMessage.Event):
     if event.sender_id not in OWNER_IDS:
         return
     settings_col.update_one({"type": "force_join_status"}, {"$set": {"status": "on"}}, upsert=True)
     await event.reply("🟢 **Force Join System Successfully ON Kar Diya Gaya Hai!**\n\nAb users ko bot use karne ke liye channels join karne honge.")
-
 
 @bot.on(events.NewMessage(pattern=r"^/resetdb"))
 async def reset_database_cmd(event: events.NewMessage.Event):
@@ -2995,7 +3592,6 @@ async def reset_database_cmd(event: events.NewMessage.Event):
         await event.reply("🧹 **MongoDB Successfully Reset!**\n\nSaare Users, Accounts Stock, aur Chat logs delete ho chuke hain.")
     except Exception as e:
         await event.reply(f"❌ Reset karne me error aaya: `{e}`")
-
 
 async def process_next_bulk_account(client, user_id, event_or_msg):
     state = user_states.get(user_id)
@@ -3052,7 +3648,6 @@ async def process_next_bulk_account(client, user_id, event_or_msg):
         await event_or_msg.reply(f"❌ Error for `{phone}`: {str(e)}\nSkipping to next...")
         await process_next_bulk_account(client, user_id, event_or_msg)
 
-
 # ================= STOCK CHECK =================
 @bot.on(events.NewMessage(pattern=r"^/stock"))
 async def stock_cmd(event: events.NewMessage.Event):
@@ -3090,7 +3685,6 @@ async def stock_cmd(event: events.NewMessage.Event):
         text += f"   ├── 🔥 Spam: `{types.get('SPAM', 0)}`\n"
         text += f"   └── 🆕 Registered: `{types.get('REGISTERED', 0)}`\n\n"
     await event.reply(text)
-
 
 # ================= BROADCAST =================
 @bot.on(events.NewMessage(pattern=r"^/(broadcast|gcast)"))
@@ -3332,6 +3926,22 @@ async def callback_handler(event: events.CallbackQuery.Event):
             await event.answer("Cancelled", alert=False)
             return
 
+        if cmd == "addnew":
+            await event.answer()
+            state["state"] = "awaiting_newreg_phone"
+            state["temp_acc_type"] = "registered"
+            try:
+                await event.reply(
+                    "✨ **REGISTER BRAND NEW TELEGRAM ID**\n\n"
+                    "⚠️ Yeh sirf un numbers ke liye hai jinpe abhi tak Telegram account nahi bana.\n\n"
+                    "📱 **Enter phone number with country code:**\n"
+                    "Example: `+919876543210`",
+                    buttons=[[styled_inline("❌ Cancel", b"back_main", "danger")]]
+                )
+            except Exception as e:
+                print(f"[ADMIN PANEL] addnew err: {e}")
+            return
+        
         # ── Read-only commands: direct execute ──
         read_only_map = {
             "stats":          stats_cmd,
@@ -3398,32 +4008,31 @@ async def callback_handler(event: events.CallbackQuery.Event):
                 stylish_welcome_text = apply_premium_emojis_to_text(stylish_welcome_text, is_premium_cb)
             else:
                 stylish_welcome_text = (
-                    f"<b>╔══════════════════════╗</b>\n"
-                    f"<b>║   {pe('💎', is_premium_cb)} WELCOME TO {pe('💎', is_premium_cb)}   ║</b>\n"
-                    f"<b>║           {bot_name}</b>\n"
-                    f"<b>╚══════════════════════╝</b>\n\n"
-                    f"{pe('👋', is_premium_cb)} Hey <b>{sender.first_name}</b>, welcome aboard!\n\n"
-                    f"<blockquote>"
-                    f"{pe('🎁', is_premium_cb)} <b>REFER & EARN</b>\n"
-                    f"{pe('🟢', is_premium_cb)} <b>Bonus Rate:</b> <code>2% Instant Cashback</code>\n"
-                    f"{pe('🔵', is_premium_cb)} <b>Kaise:</b> Jab dost wallet deposit karega, 2% bonus seedhe aapko milega\n"
-                    f"{pe('🟡', is_premium_cb)} <b>Unlimited:</b> Jitna refer karoge, utna zyada profit"
-                    f"</blockquote>\n\n"
+                    f"<b>{pe('👑', is_premium_cb)} PREMIUM TELEGRAM ACCOUNT STORE</b>\n\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"{pe('⚡️', is_premium_cb)} Instant Account Delivery\n"
+                    f"{pe('🔐', is_premium_cb)} Secure &amp; Verified Accounts\n"
+                    f"{pe('💰', is_premium_cb)} Fast &amp; Easy Payments\n"
+                    f"{pe('📩', is_premium_cb)} Automatic OTP Forwarding\n"
+                    f"{pe('🌍', is_premium_cb)} Multiple Countries Available\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"{pe('🎁', is_premium_cb)} <b>Referral &amp; Rewards</b>\n"
                     f"{pe('🔗', is_premium_cb)} <b>Your Referral Link:</b>\n"
                     f"<code>{ref_link}</code>\n\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"{pe('⚡', is_premium_cb)} <b>Choose an option below:</b> {pe('⚡', is_premium_cb)}"
+                    f"{pe('🚀', is_premium_cb)} Welcome to the ultimate marketplace for premium Telegram accounts.\n\n"
+                    f"Select an option below to get started."
                 )
 
-            # Purana Force Join message delete karo
-            try:
-                await event.delete()
-            except Exception:
-                pass
+                # Purana Force Join message delete karo
+                try:
+                    await event.delete()
+                except Exception:
+                    pass
 
-            # 👇 Seedha Typewriter Effect start karo
-            await typewriter_effect(event, stylish_welcome_text, buttons=main_keyboard())
-            return
+                stylish_welcome_text = get_start_welcome_text(user_id, stylish_welcome_text)
+                await typewriter_effect(event, stylish_welcome_text, buttons=get_start_keyboard(user_id))
+                return
             
         else:
             # Agar join nahi kiya hai toh...
@@ -3466,8 +4075,7 @@ async def callback_handler(event: events.CallbackQuery.Event):
         )
         stats_buttons = [
             [styled_inline("👥 Referral Log", b"ref_log", "primary"),
-             styled_inline("🛒 Purchase Log", b"purchase_log", "success")],
-            [styled_inline("🔙 Back", b"back_main", "primary")]
+             styled_inline("🛒 Purchase Log", b"purchase_log", "success")]
         ]
         await event.edit(stats_text, buttons=stats_buttons)
 
@@ -3540,6 +4148,19 @@ async def callback_handler(event: events.CallbackQuery.Event):
         state["temp_acc_type"] = acc_type
         state["state"] = "awaiting_country_name"
         await event.edit(f"🌍 **[Owner - {acc_type.upper()}]** Enter Country Name (e.g. India, USA):")
+
+    elif data == "add_type_newregister":
+        if not is_owner:
+            return
+        state["temp_acc_type"] = "registered"
+        state["state"] = "awaiting_newreg_phone"
+        await event.edit(
+            "✨ **REGISTER BRAND NEW TELEGRAM ID**\n\n"
+            "⚠️ Yeh sirf un numbers ke liye hai jinpe abhi tak Telegram account nahi bana.\n\n"
+            "📱 **Enter phone number with country code:**\n"
+            "Example: `+919876543210`",
+            buttons=[[styled_inline("❌ Cancel", b"back_main", "danger")]]
+        )
 
     elif data == "buy_acc":
         # ✅ Batch mode cancel
@@ -4605,6 +5226,22 @@ async def handle_text(event: events.NewMessage.Event):
                 _st = get_state(event.sender_id)
                 _st["admin_cmd_pending"] = None
                 _st["admin_testai_pending"] = None
+                # 👇 NEW: Registration state bhi clear karo
+                if _st.get("state") in (
+                    "awaiting_newreg_phone", "awaiting_newreg_name",
+                    "awaiting_newreg_otp", "awaiting_newreg_2fa",
+                    "awaiting_newreg_country", "awaiting_newreg_country_code",
+                    "awaiting_newreg_price"
+                ):
+                    _tc = _st.get("temp_client")
+                    if _tc:
+                        try:
+                            await _tc.disconnect()
+                        except Exception:
+                            pass
+                    _st["state"] = None
+                    _st["temp_client"] = None
+                    _st["temp_phone"] = None
             except Exception:
                 pass
         return
@@ -4648,6 +5285,73 @@ async def handle_text(event: events.NewMessage.Event):
         await _process_admin_pending(event, state)
         return
 
+    if is_owner:
+        owner_btn_map = {
+            "🔴 BOT OFF": "botoff",
+            "🟢 BOT ON": "boton",
+            "📊 STATS": "stats",
+            "📈 BOT STATUS": "botstatus",
+            "➕ ADD GROUP / CHANNEL": "addfjoin",
+            "📋 FJOIN LIST": "fjoinlist",
+            "🗑️ CLEAR FJOIN": "clearfjoin",
+            "🔴 DISABLE FJOIN": "disablefjoin",
+            "🟢 ENABLE FJOIN": "enablefjoin",
+            "➕ ADD ACCOUNT": "add",
+            "📥 BULK ADD": "addbulk",
+            "📦 STOCK": "stock",
+            "🚪 LOGOUT ACC": "logout",
+            "➕ ADD COUPON": "addcoupon",
+            "📋 LIST COUPONS": "listcoupons",
+            "🗑️ DELETE COUPON": "deletecoupon",
+            "➕ ADD SUPPORT": "addsupport",
+            "📋 LIST SUPPORT": "listsupport",
+            "🗑️ REMOVE SUPPORT": "removesupport",
+            "💰 CREDIT": "credit",
+            "💸 DEBIT": "debit",
+            "🟢 USDT ON": "usdton",
+            "🔴 USDT OFF": "usdtoff",
+            "📢 BROADCAST": "broadcast",
+            "✏️ SET START MSG": "setstartmsg",
+            "🔄 RESET START MSG": "resetstartmsg",
+            "🧪 TEST AI": "testai",
+            "⚠️ RESET DATABASE": "resetdb",
+        }
+        if text_upper in owner_btn_map:
+            cmd_key = owner_btn_map[text_upper]
+            direct_handlers = {
+                "stats": stats_cmd,
+                "botstatus": bot_status_cmd,
+                "fjoinlist": list_fjoin_cmd,
+                "disablefjoin": disable_fjoin_cmd,
+                "enablefjoin": enable_fjoin_cmd,
+                "add": add_single_acc_cmd,
+                "stock": stock_cmd,
+                "listcoupons": list_coupons_cmd,
+                "listsupport": list_support_cmd,
+                "usdton": usdt_on_cmd,
+                "usdtoff": usdt_off_cmd,
+                "resetstartmsg": reset_start_msg_cmd,
+                "resetdb": reset_database_cmd,
+            }
+            if cmd_key in direct_handlers:
+                await direct_handlers[cmd_key](event)
+                return
+            if cmd_key == "testai":
+                state["admin_testai_pending"] = True
+                await event.reply(
+                    "🧪 <b>TEST AI</b>\n\n📸 Send any payment screenshot.",
+                    parse_mode='html'
+                )
+                return
+            if cmd_key in ADMIN_CMD_FORMATS:
+                state["state"] = None
+                state["admin_cmd_pending"] = cmd_key
+                await event.reply(
+                    f"{ADMIN_CMD_FORMATS[cmd_key]}\n\n💬 <i>Send your input now.</i>",
+                    parse_mode='html'
+                )
+                return
+            
     if text_upper == "💳 DEPOSIT MONEY":
         sender = await event.get_sender()
         user_mention_html = f'<a href="tg://user?id={user_id}">{sender.first_name or "User"}</a>'
@@ -4955,6 +5659,107 @@ async def handle_text(event: events.NewMessage.Event):
         state["state"] = "awaiting_country_code"
         await event.reply("📞 Enter Country Code (e.g. +91, +1, +62):")
         return
+
+    
+    elif state["state"] == "awaiting_newreg_2fa" and is_owner:
+        # Rare: sign_up completed but 2FA triggered
+        password = text.strip()
+        acc_client = state.get("temp_client")
+        if not acc_client:
+            state["state"] = None
+            await event.reply("❌ Session expired. `/addnew` dobara chalao.")
+            return
+        try:
+            await acc_client.sign_in(password=password)
+            state["temp_2fa"] = password
+            state["state"] = "awaiting_newreg_country"
+            await event.reply(
+                f"✅ **2FA Verified!**\n\n"
+                f"🌍 **Ab enter karo Country Name** (jaise: India, USA):"
+            )
+        except Exception as e:
+            await event.reply(f"❌ Wrong 2FA: `{e}`\n\nDobara enter karo:")
+        return
+
+    elif state["state"] == "awaiting_newreg_country" and is_owner:
+        country = text.strip()
+        if not country:
+            await event.reply("❌ Country name empty nahi ho sakta. Dobara enter karo:")
+            return
+        state["temp_country_name"] = country
+        state["state"] = "awaiting_newreg_country_code"
+        await event.reply(
+            f"🌍 Country: `{country}`\n\n"
+            f"📞 **Enter Country Code** (jaise: +91, +1, +62):"
+        )
+        return
+
+    elif state["state"] == "awaiting_newreg_country_code" and is_owner:
+        ccode = text.strip()
+        if not ccode.startswith("+"):
+            ccode = "+" + ccode
+        state["temp_country_code"] = ccode
+        state["state"] = "awaiting_newreg_price"
+        await event.reply(
+            f"📞 Country Code: `{ccode}`\n\n"
+            f"💰 **Enter selling PRICE** for this account (jaise: 50):"
+        )
+        return
+
+    elif state["state"] == "awaiting_newreg_price" and is_owner:
+        try:
+            price = float(text.strip())
+            if price <= 0:
+                await event.reply("❌ Price 0 se zyada honi chahiye. Dobara enter karo:")
+                return
+        except ValueError:
+            await event.reply("❌ Invalid price! Sirf number enter karo (jaise: 50):")
+            return
+
+        phone = state["temp_phone"]
+        acc_client = state.get("temp_client")
+
+        accounts_col.update_one(
+            {"phone": phone},
+            {"$set": {
+                "phone": phone,
+                "price": price,
+                "country_name": state.get("temp_country_name", "Unknown"),
+                "country_code": state.get("temp_country_code", "+"),
+                "type": "registered",
+                "sold": False,
+                "2fa_password": state.get("temp_2fa"),
+                "first_name": state.get("temp_first_name", ""),
+                "last_name": state.get("temp_last_name", ""),
+                "registered_at": datetime.now(timezone.utc),
+            }},
+            upsert=True
+        )
+
+        if acc_client:
+            try:
+                await acc_client.disconnect()
+            except Exception:
+                pass
+
+        state["state"] = None
+        state["temp_phone"] = None
+        state["temp_client"] = None
+
+        await event.reply(
+            f"🎉 **NEW ACCOUNT SUCCESSFULLY REGISTERED & ADDED TO STOCK!**\n\n"
+            f"<blockquote>"
+            f"📱 **Phone:** `{phone}`\n"
+            f"👤 **Name:** {state.get('temp_first_name', '')} {state.get('temp_last_name', '')}\n"
+            f"🌍 **Country:** {state.get('temp_country_name', '')} ({state.get('temp_country_code', '')})\n"
+            f"💰 **Price:** ₹{price}\n"
+            f"🏷️ **Type:** Registered"
+            f"</blockquote>\n\n"
+            f"✨ Ab yeh user is account ko buy kar sakta hai.",
+            parse_mode='html'
+        )
+        return
+    # ═══════════════════════════════════════════════════════════
 
     elif state["state"] == "awaiting_country_code" and is_owner:
         state["temp_country_code"] = text.strip()
@@ -5337,6 +6142,36 @@ async def handle_text(event: events.NewMessage.Event):
             await event.reply("❌ Invalid amount. Enter a valid number (e.g., 100):")
 
 
+# ═══════════════════════════════════════════════════════════
+# ═══════ /add → "Register NEW ID" Callback ═════════════════
+# ═══════════════════════════════════════════════════════════
+
+@bot.on(events.CallbackQuery(data=b"add_type_newregister"))
+async def add_type_newregister_cb(event):
+    """Button click → /addnew flow trigger karo (same as /addnew command)."""
+    if event.sender_id not in OWNER_IDS:
+        await event.answer("❌ Owner only!", alert=True)
+        return
+    
+    # State reset
+    state = get_state(event.sender_id)
+    state["state"] = "awaiting_newreg_phone"
+    state["newreg_client"] = None
+    state["newreg_phone"] = None
+    state["newreg_phone_code_hash"] = None
+    
+    await event.answer()  # Button loading hataao
+    await event.respond(
+        "✨ <b>REGISTER NEW TELEGRAM ID</b>\n\n"
+        "⚠️ <b>Sirf FRESH numbers ke liye!</b>\n"
+        "🔍 Pehle number check hoga — registered mila toh <b>BLOCK</b>.\n\n"
+        "📱 <b>Enter phone number with country code:</b>\n"
+        "Example: <code>+919876543210</code>",
+        parse_mode='html'
+    )
+
+# ═══════════════════════════════════════════════════════════
+
 # Photo handler (Telethon routes photos through NewMessage as well)
 @bot.on(events.NewMessage())
 async def handle_photo(event: events.NewMessage.Event):
@@ -5401,7 +6236,6 @@ async def handle_photo(event: events.NewMessage.Event):
         ]
         await event.reply(customer_text, buttons=keyboard)
 
-
 # ================= WEB SERVER =================
 from aiohttp import web
 
@@ -5418,7 +6252,6 @@ async def web_server():
     await site.start()
     print(f"Web server started on port {port}")
 
-
 async def main():
     print("Bot started with MongoDB persistence...")
     print(f"MONGO_URI: {'SET' if MONGO_URI else 'MISSING'}")
@@ -5433,7 +6266,6 @@ async def main():
     print(f"✅ Bot username: @{me.username}")
     print("Bot is running...")
     await bot.run_until_disconnected()
-
 
 if __name__ == "__main__":
     asyncio.run(main())
